@@ -9,6 +9,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from . import config as cfgmod
 from . import translate as tr
+from . import usage
 from .streaming import StreamTranslator, sse
 
 
@@ -61,8 +62,11 @@ def create_app() -> FastAPI:
             except httpx.HTTPError as e:
                 return JSONResponse(tr.error_body(502, f"upstream connection error: {e}"), status_code=502)
             if r.status_code != 200:
+                usage.record(deployment, 0, 0, r.status_code, r.headers)
                 return _err(r.status_code, r.content)
-            return JSONResponse(tr.response_to_anthropic(r.json(), model or deployment))
+            resp = tr.response_to_anthropic(r.json(), model or deployment)
+            usage.record(deployment, resp["usage"]["input_tokens"], resp["usage"]["output_tokens"], 200, r.headers)
+            return JSONResponse(resp)
 
         oai["stream"] = True
         oai["stream_options"] = {"include_usage": True}
@@ -74,6 +78,7 @@ def create_app() -> FastAPI:
         if r.status_code != 200:
             raw = await r.aread()
             await r.aclose()
+            usage.record(deployment, 0, 0, r.status_code, r.headers)
             return _err(r.status_code, raw)
 
         async def gen():
@@ -93,6 +98,7 @@ def create_app() -> FastAPI:
                         yield ev
                 for ev in st.finish():
                     yield ev
+                usage.record(deployment, st.input_tokens, st.output_tokens, 200, r.headers)
             except httpx.HTTPError as e:
                 yield sse("error", tr.error_body(502, f"upstream stream error: {e}"))
             finally:
