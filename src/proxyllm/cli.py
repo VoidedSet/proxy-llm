@@ -141,3 +141,46 @@ def info(name: str = typer.Argument(..., help="Model / deployment name")):
         console.print(f"{h}: {v}")
     if res.ok and not res.headers:
         console.print("(no rate-limit headers returned by this deployment)")
+
+
+ROLES = ("opus", "sonnet", "haiku")
+
+
+@app.command()
+def select(
+    opus: str = typer.Option(None, help="Deployment for the 'opus' (big) role"),
+    sonnet: str = typer.Option(None, help="Deployment for the 'sonnet' (default) role"),
+    haiku: str = typer.Option(None, help="Deployment for the 'haiku' (small/fast) role"),
+    manual: bool = typer.Option(False, help="Type deployment names instead of listing models"),
+):
+    """Pick which deployments to use and map them to Claude Code roles."""
+    import questionary
+
+    from . import catalog
+
+    cfg = cfgmod.load()
+    given = {"opus": opus, "sonnet": sonnet, "haiku": haiku}
+    if any(given.values()):
+        cfg.roles.update({r: v for r, v in given.items() if v})
+    else:
+        choices: list[str] = []
+        if not manual:
+            client = _client()
+            choices = sorted(r["id"] for r in map(catalog.merge, client.list_models()) if r["chat"])
+            deps = client.list_deployments()
+            if deps:
+                choices = sorted({d["id"] for d in deps} | set(choices))
+        for role in ROLES:
+            cur = cfg.roles.get(role)
+            if choices:
+                ans = questionary.select(f"Model for {role}:", choices=choices,
+                                         default=cur if cur in choices else None).ask()
+            else:
+                ans = questionary.text(f"Deployment name for {role}:", default=cur or "").ask()
+            if not ans:
+                raise typer.Exit(1)
+            cfg.roles[role] = ans
+    cfg.selected = sorted(set(cfg.roles.values()))
+    cfgmod.save(cfg)
+    for r in ROLES:
+        console.print(f"{r:7} -> {cfg.roles.get(r, '-')}")
