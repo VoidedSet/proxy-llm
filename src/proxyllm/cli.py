@@ -189,6 +189,12 @@ def select(
         console.print(f"{r:7} -> {cfg.roles.get(r, '-')}")
 
 
+# Ambient settings that would make Claude Code ignore ANTHROPIC_BASE_URL
+SCRUB_ENV = ("CLAUDE_CODE_USE_FOUNDRY", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX",
+             "ANTHROPIC_API_KEY", "ANTHROPIC_FOUNDRY_API_KEY", "ANTHROPIC_FOUNDRY_RESOURCE",
+             "ANTHROPIC_FOUNDRY_BASE_URL", "ANTHROPIC_FOUNDARY_API_KEY")
+
+
 def _claude_env(cfg, port: int) -> dict[str, str]:
     r = cfg.roles
     main = r.get("sonnet") or (cfg.selected[0] if cfg.selected else "")
@@ -283,7 +289,8 @@ def claude(ctx: typer.Context):
     else:
         console.print(f"[yellow]Using proxy already running on port {cfg.port}[/yellow]")
     try:
-        code = subprocess.call([exe, *ctx.args], env={**os.environ, **_claude_env(cfg, cfg.port)})
+        child = {k: v for k, v in os.environ.items() if k not in SCRUB_ENV}
+        code = subprocess.call([exe, *ctx.args], env={**child, **_claude_env(cfg, cfg.port)})
     finally:
         if server:
             server.should_exit = True

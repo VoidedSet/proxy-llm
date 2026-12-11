@@ -23,6 +23,8 @@ class Config:
     api_key: str = ""
     api_version: str = "2025-04-01-preview"
     port: int = 4000
+    # optional override for Claude (Anthropic-API) deployments, e.g. https://X.services.ai.azure.com/anthropic
+    anthropic_base_url: str = ""
     # role (opus/sonnet/haiku) -> deployment name
     roles: dict[str, str] = field(default_factory=dict)
     selected: list[str] = field(default_factory=list)

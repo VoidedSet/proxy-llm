@@ -82,3 +82,24 @@ def test_count_tokens(tmp_path, monkeypatch):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app()), base_url="http://t") as c:
             return await c.post("/v1/messages/count_tokens", json={"messages": [{"role": "user", "content": "a" * 400}]})
     assert asyncio.run(go()).json()["input_tokens"] >= 100
+
+
+@respx.mock
+def test_claude_passthrough_fallback_base(tmp_path, monkeypatch):
+    monkeypatch.setenv("PROXYLLM_HOME", str(tmp_path))
+    config.save(config.Config(endpoint=EP, api_key="k", roles={"sonnet": "claude-sonnet-5-5"},
+                              selected=["claude-sonnet-5-5"]))
+    first = respx.post("https://x.services.ai.azure.com/anthropic/v1/messages").mock(return_value=httpx.Response(404))
+    second = respx.post(f"{EP}/anthropic/v1/messages").mock(
+        return_value=httpx.Response(200, json={"type": "message", "content": [{"type": "text", "text": "hi"}]}))
+
+    async def go():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app()), base_url="http://t") as c:
+            return await c.post("/v1/messages", json={"model": "claude-sonnet-4", "max_tokens": 5,
+                                                      "messages": [{"role": "user", "content": "x"}]})
+    r = asyncio.run(go())
+    assert r.status_code == 200 and r.json()["content"][0]["text"] == "hi"
+    assert first.called and second.called
+    sent = json.loads(second.calls[0].request.content)
+    assert sent["model"] == "claude-sonnet-5-5"
+    assert second.calls[0].request.headers["x-api-key"] == "k"

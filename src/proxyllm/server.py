@@ -39,6 +39,52 @@ def create_app() -> FastAPI:
             msg = raw.decode(errors="replace")
         return JSONResponse(tr.error_body(r_status, msg), status_code=r_status)
 
+    working_base: dict[str, str] = {}
+
+    def anthropic_bases(cfg) -> list[str]:
+        if cfg.anthropic_base_url:
+            return [cfg.anthropic_base_url.rstrip("/")]
+        if working_base.get(cfg.endpoint):
+            return [working_base[cfg.endpoint]]
+        host = cfg.endpoint.replace(".openai.azure.com", ".services.ai.azure.com")
+        return [host + "/anthropic", cfg.endpoint + "/anthropic"]
+
+    async def passthrough(request: Request, cfg, body: dict, deployment: str):
+        """Claude deployments already speak the Anthropic API: forward as-is."""
+        body = {**body, "model": deployment}
+        key = cfg.effective_key()
+        headers = {"x-api-key": key, "api-key": key, "content-type": "application/json",
+                   "anthropic-version": request.headers.get("anthropic-version", "2023-06-01")}
+        if request.headers.get("anthropic-beta"):
+            headers["anthropic-beta"] = request.headers["anthropic-beta"]
+        bases = anthropic_bases(cfg)
+        r = None
+        for i, base in enumerate(bases):
+            try:
+                r = await http.send(http.build_request("POST", f"{base}/v1/messages", headers=headers, json=body),
+                                    stream=True)
+            except httpx.HTTPError as e:
+                if i == len(bases) - 1:
+                    return JSONResponse(tr.error_body(502, f"upstream connection error: {e}"), status_code=502)
+                continue
+            if r.status_code == 404 and i < len(bases) - 1:
+                await r.aclose()
+                continue
+            if r.status_code == 200:
+                working_base[cfg.endpoint] = base
+            break
+        usage.record(deployment, 0, 0, r.status_code, r.headers)
+
+        async def gen():
+            try:
+                async for chunk in r.aiter_raw():
+                    yield chunk
+            finally:
+                await r.aclose()
+
+        return StreamingResponse(gen(), status_code=r.status_code,
+                                 media_type=r.headers.get("content-type", "application/json"))
+
     @app.post("/v1/messages/count_tokens")
     async def count_tokens(request: Request):
         # Azure has no tokenizer endpoint; ~4 chars/token estimate is enough for Claude Code.
@@ -53,6 +99,8 @@ def create_app() -> FastAPI:
         body = await request.json()
         model = body.get("model", "")
         deployment = tr.resolve_deployment(model, cfg)
+        if deployment.lower().startswith("claude"):
+            return await passthrough(request, cfg, body, deployment)
         oai = tr.request_to_openai(body, deployment)
         url, params, headers = upstream(cfg, deployment)
 
