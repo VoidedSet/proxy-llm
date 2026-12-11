@@ -60,3 +60,84 @@ def show():
     console.print(f"api version: {cfg.api_version}")
     console.print(f"port:        {cfg.port}")
     console.print(f"roles:       {cfg.roles or '-'}")
+
+
+def _client():
+    from .azure import AzureClient
+
+    cfg = cfgmod.load()
+    if not cfg.endpoint or not cfg.effective_key():
+        console.print("[red]Not configured.[/red] Run: proxyllm init")
+        raise typer.Exit(1)
+    return AzureClient(cfg.endpoint, cfg.effective_key(), cfg.api_version)
+
+
+def _fmt(n):
+    return "-" if n is None else (f"{n // 1000}k" if n >= 1000 else str(n))
+
+
+@app.command()
+def models(
+    all_: bool = typer.Option(False, "--all", help="Include non-chat models (embeddings etc.)"),
+    probe: bool = typer.Option(False, "--probe", help="Test which models are deployed & callable"),
+    as_json: bool = typer.Option(False, "--json"),
+):
+    """List models on the endpoint with context limits and capabilities."""
+    import json as _json
+
+    from rich.table import Table
+
+    from . import catalog
+
+    client = _client()
+    try:
+        recs = [catalog.merge(m) for m in client.list_models()]
+    except Exception as e:  # noqa: BLE001
+        console.print(f"[red]Failed to list models:[/red] {e}")
+        raise typer.Exit(1)
+    if not all_:
+        recs = [r for r in recs if r["chat"]]
+    recs.sort(key=lambda r: r["id"])
+
+    deployed: dict[str, str] = {}
+    if probe:
+        deps = client.list_deployments()
+        names = [d.get("id") for d in deps] if deps else [r["id"] for r in recs]
+        for n in names:
+            res = client.probe(n)
+            deployed[n] = "yes" if res.ok else f"no ({res.status})"
+    if as_json:
+        console.print_json(_json.dumps({"models": recs, "deployed": deployed}))
+        return
+    t = Table(title=f"{len(recs)} models @ {client.endpoint}")
+    for c in ("model", "status", "context", "max out", "reasoning", "capabilities") + (("callable",) if probe else ()):
+        t.add_column(c)
+    for r in recs:
+        row = [r["id"], str(r["status"] or "-"), _fmt(r["context"]), _fmt(r["max_output"]),
+               "-" if r["reasoning"] is None else str(r["reasoning"]), ",".join(r["capabilities"]) or "-"]
+        if probe:
+            row.append(deployed.get(r["id"], "-"))
+        t.add_row(*row)
+    console.print(t)
+    if probe:
+        extra = set(deployed) - {r["id"] for r in recs}
+        for n in sorted(extra):
+            console.print(f"deployment [bold]{n}[/bold]: {deployed[n]}")
+
+
+@app.command()
+def info(name: str = typer.Argument(..., help="Model / deployment name")):
+    """Everything known about one model, incl. live rate limits from a probe call."""
+    from . import catalog
+
+    client = _client()
+    api = next((m for m in client.list_models() if m.get("id") == name), {"id": name})
+    rec = catalog.merge(api)
+    for k, v in rec.items():
+        console.print(f"{k:13} {v}")
+    res = client.probe(name)
+    console.print(f"\nprobe:        {'OK' if res.ok else 'FAILED'} (HTTP {res.status}) {res.detail}")
+    for h, v in res.headers.items():
+        console.print(f"{h}: {v}")
+    if res.ok and not res.headers:
+        console.print("(no rate-limit headers returned by this deployment)")
