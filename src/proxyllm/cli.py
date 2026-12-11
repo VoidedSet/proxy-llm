@@ -1,4 +1,7 @@
-from __future__ import annotations
+﻿from __future__ import annotations
+
+import os
+import shutil
 
 import httpx
 import typer
@@ -53,7 +56,7 @@ def show():
     """Show current config (key masked)."""
     cfg = cfgmod.load()
     k = cfg.effective_key()
-    masked = (k[:4] + "…" + k[-4:]) if len(k) > 8 else ("set" if k else "NOT SET")
+    masked = (k[:4] + "â€¦" + k[-4:]) if len(k) > 8 else ("set" if k else "NOT SET")
     console.print(f"config:      {cfgmod.config_path()}")
     console.print(f"endpoint:    {cfg.endpoint or 'NOT SET'}")
     console.print(f"api key:     {masked}")
@@ -184,3 +187,105 @@ def select(
     cfgmod.save(cfg)
     for r in ROLES:
         console.print(f"{r:7} -> {cfg.roles.get(r, '-')}")
+
+
+def _claude_env(cfg, port: int) -> dict[str, str]:
+    r = cfg.roles
+    main = r.get("sonnet") or (cfg.selected[0] if cfg.selected else "")
+    env = {
+        "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{port}",
+        "ANTHROPIC_AUTH_TOKEN": "proxyllm-local",
+        "ANTHROPIC_MODEL": main,
+        "ANTHROPIC_DEFAULT_OPUS_MODEL": r.get("opus", main),
+        "ANTHROPIC_DEFAULT_SONNET_MODEL": main,
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL": r.get("haiku", main),
+        "ANTHROPIC_SMALL_FAST_MODEL": r.get("haiku", main),
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+    }
+    return {k: v for k, v in env.items() if v}
+
+
+def _require_ready(cfg):
+    if not cfg.endpoint or not cfg.effective_key():
+        console.print("[red]Not configured.[/red] Run: proxyllm init")
+        raise typer.Exit(1)
+    if not cfg.roles and not cfg.selected:
+        console.print("[red]No models selected.[/red] Run: proxyllm select")
+        raise typer.Exit(1)
+
+
+@app.command()
+def serve(port: int = typer.Option(None, help="Port (default from config, 4000)"),
+          host: str = typer.Option("127.0.0.1")):
+    """Run the proxy server (Anthropic API in, Azure OpenAI out)."""
+    import uvicorn
+
+    from .server import create_app
+
+    cfg = cfgmod.load()
+    _require_ready(cfg)
+    port = port or cfg.port
+    console.print(f"proxyllm listening on http://{host}:{port}  ->  {cfg.endpoint}")
+    console.print(f"roles: {cfg.roles}")
+    uvicorn.run(create_app(), host=host, port=port, log_level="warning")
+
+
+@app.command()
+def env(shell: str = typer.Option(None, help="powershell | bash | cmd (default: auto)")):
+    """Print the env vars that point Claude Code at proxyllm."""
+    cfg = cfgmod.load()
+    _require_ready(cfg)
+    shell = shell or ("powershell" if os.name == "nt" else "bash")
+    for k, v in _claude_env(cfg, cfg.port).items():
+        if shell == "powershell":
+            print(f'$env:{k} = "{v}"')
+        elif shell == "cmd":
+            print(f"set {k}={v}")
+        else:
+            print(f'export {k}="{v}"')
+
+
+@app.command(context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
+def claude(ctx: typer.Context):
+    """Start the proxy in the background and launch Claude Code against it.
+
+    Extra args are passed to claude, e.g.  proxyllm claude -- -p "hello"
+    """
+    import socket
+    import subprocess
+    import threading
+    import time
+
+    import uvicorn
+
+    from .server import create_app
+
+    cfg = cfgmod.load()
+    _require_ready(cfg)
+    exe = shutil.which("claude")
+    if not exe:
+        console.print("[red]`claude` not found on PATH.[/red] Install Claude Code first.")
+        raise typer.Exit(1)
+
+    def port_open() -> bool:
+        with socket.socket() as s:
+            s.settimeout(0.3)
+            return s.connect_ex(("127.0.0.1", cfg.port)) == 0
+
+    server = None
+    if not port_open():
+        server = uvicorn.Server(uvicorn.Config(create_app(), host="127.0.0.1", port=cfg.port, log_level="error"))
+        threading.Thread(target=server.run, daemon=True).start()
+        for _ in range(50):
+            if port_open():
+                break
+            time.sleep(0.1)
+    else:
+        console.print(f"[yellow]Using proxy already running on port {cfg.port}[/yellow]")
+    try:
+        code = subprocess.call([exe, *ctx.args], env={**os.environ, **_claude_env(cfg, cfg.port)})
+    finally:
+        if server:
+            server.should_exit = True
+    raise typer.Exit(code)
+
