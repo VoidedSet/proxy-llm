@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "proxyllm"
-version = "0.1.0"
+version = "1.0.0"
 description = "Tiny proxy that lets Claude Code use an Azure OpenAI endpoint (URL + API key only)."
 readme = "README.md"
 requires-python = ">=3.11"
