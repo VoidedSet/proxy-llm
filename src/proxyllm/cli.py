@@ -196,12 +196,47 @@ def select(
     cfgmod.save(cfg)
     for r in ROLES:
         console.print(f"{r:7} -> {cfg.roles.get(r, '-')}")
+    synced = _sync_claude_settings(cfg)
+    if synced:
+        console.print(f"Synced model env in {synced}")
 
 
 # Ambient settings that would make Claude Code ignore ANTHROPIC_BASE_URL
 SCRUB_ENV = ("CLAUDE_CODE_USE_FOUNDRY", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX",
              "ANTHROPIC_API_KEY", "ANTHROPIC_FOUNDRY_API_KEY", "ANTHROPIC_FOUNDRY_RESOURCE",
              "ANTHROPIC_FOUNDRY_BASE_URL", "ANTHROPIC_FOUNDARY_API_KEY")
+
+
+MODEL_ENV_KEYS = (
+    "ANTHROPIC_MODEL",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    "ANTHROPIC_SMALL_FAST_MODEL",
+)
+
+
+def _sync_claude_settings(cfg) -> str | None:
+    """If ~/.claude/settings.json has an 'env' dict, keep its model keys in sync with cfg.roles."""
+    import json
+    from pathlib import Path
+
+    p = Path(os.environ.get("CLAUDE_SETTINGS_PATH", Path.home() / ".claude" / "settings.json"))
+    if not p.exists():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except ValueError:
+        return None
+    env_block = data.get("env")
+    if not isinstance(env_block, dict):
+        return None
+    desired = _claude_env(cfg, cfg.port)
+    for k in MODEL_ENV_KEYS:
+        if k in desired:
+            env_block[k] = desired[k]
+    p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    return str(p)
 
 
 def _claude_env(cfg, port: int) -> dict[str, str]:
