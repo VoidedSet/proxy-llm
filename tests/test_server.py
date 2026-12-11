@@ -95,3 +95,22 @@ def post(path, **kw):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app()), base_url="http://t") as c:
             return await c.post(path, **kw)
     return asyncio.run(go())
+
+
+@respx.mock
+def test_reasoning_effort_none_retry_with_tools(tmp_path, monkeypatch):
+    monkeypatch.setenv("PROXYLLM_HOME", str(tmp_path))
+    config.save(config.Config(endpoint=EP, api_key="k", roles={"opus": "gpt-6.1-sol"}, selected=["gpt-6.1-sol"]))
+    route = respx.post(f"{EP}/openai/deployments/gpt-6.1-sol/chat/completions").mock(
+        side_effect=[
+            httpx.Response(400, json={"error": {"message": "Function tools with reasoning_effort are not supported"}}),
+            httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {"content": "ok"}}],
+                                      "usage": {"prompt_tokens": 1, "completion_tokens": 1}}),
+        ]
+    )
+    r = post("/v1/messages", json={"model": "claude-opus-4", "max_tokens": 10,
+                                   "tools": [{"name": "ls", "input_schema": {"type": "object"}}],
+                                   "messages": [{"role": "user", "content": "hi"}]})
+    assert r.status_code == 200 and r.json()["content"][0]["text"] == "ok"
+    assert len(route.calls) == 2
+    assert json.loads(route.calls[1].request.content)["reasoning_effort"] == "none"

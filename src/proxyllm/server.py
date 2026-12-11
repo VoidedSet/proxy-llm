@@ -40,6 +40,7 @@ def create_app() -> FastAPI:
         return JSONResponse(tr.error_body(r_status, msg), status_code=r_status)
 
     working_base: dict[str, str] = {}
+    no_reasoning_tools: set[str] = set()
 
     def anthropic_bases(cfg) -> list[str]:
         if cfg.anthropic_base_url:
@@ -102,13 +103,41 @@ def create_app() -> FastAPI:
         if deployment.lower().startswith("claude"):
             return await passthrough(request, cfg, body, deployment)
         oai = tr.request_to_openai(body, deployment)
+        if deployment in no_reasoning_tools and oai.get("tools"):
+            oai["reasoning_effort"] = "none"
         url, params, headers = upstream(cfg, deployment)
+        stream = bool(body.get("stream"))
+        if stream:
+            oai["stream"] = True
+            oai["stream_options"] = {"include_usage": True}
 
-        if not body.get("stream"):
-            try:
-                r = await http.post(url, params=params, headers=headers, json=oai)
-            except httpx.HTTPError as e:
-                return JSONResponse(tr.error_body(502, f"upstream connection error: {e}"), status_code=502)
+        async def send_once():
+            if not stream:
+                return await http.post(url, params=params, headers=headers, json=oai)
+            return await http.send(http.build_request("POST", url, params=params, headers=headers, json=oai), stream=True)
+
+        try:
+            r = await send_once()
+        except httpx.HTTPError as e:
+            return JSONResponse(tr.error_body(502, f"upstream connection error: {e}"), status_code=502)
+
+        if r.status_code == 400 and oai.get("tools") and oai.get("reasoning_effort") != "none":
+            raw = (await r.aread()) if stream else r.content
+            if b"reasoning_effort" in raw:
+                if stream:
+                    await r.aclose()
+                no_reasoning_tools.add(deployment)
+                oai["reasoning_effort"] = "none"
+                try:
+                    r = await send_once()
+                except httpx.HTTPError as e:
+                    return JSONResponse(tr.error_body(502, f"upstream connection error: {e}"), status_code=502)
+            elif stream:
+                await r.aclose()
+                usage.record(deployment, 0, 0, 400, r.headers)
+                return _err(400, raw)
+
+        if not stream:
             if r.status_code != 200:
                 usage.record(deployment, 0, 0, r.status_code, r.headers)
                 return _err(r.status_code, r.content)
@@ -116,13 +145,6 @@ def create_app() -> FastAPI:
             usage.record(deployment, resp["usage"]["input_tokens"], resp["usage"]["output_tokens"], 200, r.headers)
             return JSONResponse(resp)
 
-        oai["stream"] = True
-        oai["stream_options"] = {"include_usage": True}
-        req = http.build_request("POST", url, params=params, headers=headers, json=oai)
-        try:
-            r = await http.send(req, stream=True)
-        except httpx.HTTPError as e:
-            return JSONResponse(tr.error_body(502, f"upstream connection error: {e}"), status_code=502)
         if r.status_code != 200:
             raw = await r.aread()
             await r.aclose()
