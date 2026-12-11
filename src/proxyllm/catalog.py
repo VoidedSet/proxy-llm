@@ -11,6 +11,7 @@ from .config import home_dir
 
 # prefix -> facts (context in tokens)
 STATIC: dict[str, dict] = {
+    "gpt-6": {"context": 400_000, "max_output": 128_000, "reasoning": True, "vision": True, "tools": True},
     "gpt-5": {"context": 400_000, "max_output": 128_000, "reasoning": True, "vision": True, "tools": True},
     "gpt-4.1": {"context": 1_047_576, "max_output": 32_768, "reasoning": False, "vision": True, "tools": True},
     "gpt-4o": {"context": 128_000, "max_output": 16_384, "reasoning": False, "vision": True, "tools": True},
@@ -52,7 +53,7 @@ def merge(api_model: dict) -> dict:
         "lifecycle": api_model.get("lifecycle_status"),
         "deprecation": api_model.get("deprecation"),
         "capabilities": [k for k, v in caps.items() if v is True],
-        "chat": bool(caps.get("chat_completion") or caps.get("inference")),
+        "chat": bool(caps.get("chat_completion")),
         "context": info.get("context"),
         "max_output": info.get("max_output"),
         "reasoning": info.get("reasoning"),
