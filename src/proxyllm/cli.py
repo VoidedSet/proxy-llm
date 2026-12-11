@@ -289,3 +289,30 @@ def claude(ctx: typer.Context):
             server.should_exit = True
     raise typer.Exit(code)
 
+
+
+@app.command()
+def usage(days: int = typer.Option(0, help="Only the last N days (0 = all time)"),
+          reset: bool = typer.Option(False, help="Delete the usage log")):
+    """Token/request counts seen by the proxy, plus last rate limits reported by Azure."""
+    import time
+
+    from rich.table import Table
+
+    from . import usage as u
+
+    if reset:
+        u._path().unlink(missing_ok=True)
+        console.print("usage log cleared")
+        return
+    data = u.summarize(int(time.time()) - days * 86400 if days else 0)
+    if not data:
+        console.print("No usage recorded yet.")
+        return
+    t = Table(title="proxyllm usage")
+    for c in ("deployment", "requests", "errors", "input tok", "output tok", "last rate limit"):
+        t.add_column(c)
+    for name, d in sorted(data.items()):
+        rl = ", ".join(f"{k.replace('x-ratelimit-', '')}={v}" for k, v in d["rate_limit"].items()) or "-"
+        t.add_row(name, str(d["requests"]), str(d["errors"]), f"{d['in']:,}", f"{d['out']:,}", rl)
+    console.print(t)
