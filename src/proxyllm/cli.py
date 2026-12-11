@@ -342,6 +342,14 @@ def claude(ctx: typer.Context):
 
 
 
+def _fmt_tok(n: int) -> str:
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.2f}".rstrip("0").rstrip(".") + "M"
+    if n >= 1_000:
+        return f"{n / 1_000:.1f}".rstrip("0").rstrip(".") + "k"
+    return str(n)
+
+
 @app.command()
 def usage(days: int = typer.Option(0, help="Only the last N days (0 = all time)"),
           reset: bool = typer.Option(False, help="Delete the usage log")):
@@ -361,9 +369,14 @@ def usage(days: int = typer.Option(0, help="Only the last N days (0 = all time)"
         console.print("No usage recorded yet.")
         return
     t = Table(title="proxyllm usage")
-    for c in ("deployment", "requests", "errors", "input tok", "output tok", "last rate limit"):
-        t.add_column(c)
-    for name, d in sorted(data.items()):
+    t.add_column("deployment")
+    for c in ("requests", "errors", "input tok", "output tok", "total tok"):
+        t.add_column(c, justify="right")
+    t.add_column("last rate limit")
+    ranked = sorted(data.items(), key=lambda kv: (kv[1]["in"] + kv[1]["out"], kv[1]["requests"]), reverse=True)
+    for name, d in ranked:
         rl = ", ".join(f"{k.replace('x-ratelimit-', '')}={v}" for k, v in d["rate_limit"].items()) or "-"
-        t.add_row(name, str(d["requests"]), str(d["errors"]), f"{d['in']:,}", f"{d['out']:,}", rl)
+        tot = d["in"] + d["out"]
+        t.add_row(name, str(d["requests"]), str(d["errors"]),
+                  _fmt_tok(d["in"]), _fmt_tok(d["out"]), _fmt_tok(tot), rl)
     console.print(t)

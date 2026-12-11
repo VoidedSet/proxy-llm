@@ -11,3 +11,10 @@ def test_record_and_summarize(tmp_path, monkeypatch):
     assert s["d1"]["rate_limit"] == {"x-ratelimit-remaining-tokens": "99"}
     assert s["d2"]["out"] == 4
     assert usage.summarize(since=2**40) == {}
+
+
+def test_fmt_tok():
+    from proxyllm.cli import _fmt_tok
+    assert _fmt_tok(500) == "500"
+    assert _fmt_tok(12_400) == "12.4k"
+    assert _fmt_tok(1_250_000) == "1.25M"
