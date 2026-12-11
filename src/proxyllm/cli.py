@@ -82,6 +82,7 @@ def _fmt(n):
 @app.command()
 def models(
     all_: bool = typer.Option(False, "--all", help="Include non-chat models (embeddings etc.)"),
+    deployed_only: bool = typer.Option(False, "--deployed", help="Only show deployed models on this resource"),
     probe: bool = typer.Option(False, "--probe", help="Test which models are deployed & callable"),
     as_json: bool = typer.Option(False, "--json"),
 ):
@@ -98,14 +99,21 @@ def models(
     except Exception as e:  # noqa: BLE001
         console.print(f"[red]Failed to list models:[/red] {e}")
         raise typer.Exit(1)
+    deps = client.list_deployments()
+    dep_names = {d.get("id") for d in deps} if deps else None
+    if deployed_only and dep_names is not None:
+        recs = [r for r in recs if r["id"] in dep_names]
     if not all_:
         recs = [r for r in recs if r["chat"]]
-    recs.sort(key=lambda r: r["id"])
+    # Deduplicate by id (Azure occasionally returns duplicate entries)
+    seen: dict[str, dict] = {}
+    for r in recs:
+        seen[r["id"]] = r
+    recs = sorted(seen.values(), key=lambda r: r["id"])
 
     deployed: dict[str, str] = {}
     if probe:
-        deps = client.list_deployments()
-        names = [d.get("id") for d in deps] if deps else [r["id"] for r in recs]
+        names = sorted(dep_names) if dep_names is not None else [r["id"] for r in recs]
         for n in names:
             res = client.probe(n)
             deployed[n] = "yes" if res.ok else f"no ({res.status})"
@@ -169,10 +177,11 @@ def select(
         choices: list[str] = []
         if not manual:
             client = _client()
-            choices = sorted(r["id"] for r in map(catalog.merge, client.list_models()) if r["chat"])
             deps = client.list_deployments()
             if deps:
-                choices = sorted({d["id"] for d in deps} | set(choices))
+                choices = sorted({d["id"] for d in deps})
+            else:
+                choices = sorted({r["id"] for r in map(catalog.merge, client.list_models()) if r["chat"]})
         for role in ROLES:
             cur = cfg.roles.get(role)
             if choices:
