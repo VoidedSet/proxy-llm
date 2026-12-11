@@ -8,6 +8,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from . import config as cfgmod
+from . import responses as respmod
 from . import translate as tr
 from . import usage
 from .streaming import StreamTranslator, sse
@@ -41,6 +42,7 @@ def create_app() -> FastAPI:
 
     working_base: dict[str, str] = {}
     no_reasoning_tools: set[str] = set()
+    use_responses: set[str] = set()
 
     def anthropic_bases(cfg) -> list[str]:
         if cfg.anthropic_base_url:
@@ -94,6 +96,70 @@ def create_app() -> FastAPI:
             + len(json.dumps(body.get("tools", [])))
         return {"input_tokens": max(1, chars // 4)}
 
+    async def call_responses(cfg, body: dict, model: str, deployment: str, stream: bool):
+        payload = respmod.request_to_responses(body, deployment)
+        if stream:
+            payload["stream"] = True
+        headers = {"api-key": cfg.effective_key(), "content-type": "application/json"}
+        targets = [
+            (f"{cfg.endpoint}/openai/responses", {"api-version": cfg.api_version}),
+            (f"{cfg.endpoint}/openai/v1/responses", {}),
+        ]
+        r = None
+        for i, (u, p) in enumerate(targets):
+            try:
+                r = await (http.send(http.build_request("POST", u, params=p, headers=headers, json=payload), stream=True)
+                           if stream else http.post(u, params=p, headers=headers, json=payload))
+            except httpx.HTTPError as e:
+                if i == len(targets) - 1:
+                    return JSONResponse(tr.error_body(502, f"upstream connection error: {e}"), status_code=502)
+                continue
+            if r.status_code == 404 and i < len(targets) - 1:
+                if stream:
+                    await r.aclose()
+                continue
+            break
+        if not stream:
+            if r.status_code != 200:
+                usage.record(deployment, 0, 0, r.status_code, r.headers)
+                return _err(r.status_code, r.content)
+            out = respmod.responses_to_anthropic(r.json(), model or deployment)
+            usage.record(deployment, out["usage"]["input_tokens"], out["usage"]["output_tokens"], 200, r.headers)
+            return JSONResponse(out)
+        if r.status_code != 200:
+            raw = await r.aread()
+            await r.aclose()
+            usage.record(deployment, 0, 0, r.status_code, r.headers)
+            return _err(r.status_code, raw)
+
+        async def rgen():
+            st = respmod.ResponsesStreamTranslator(model or deployment)
+            ev_name = ""
+            try:
+                async for line in r.aiter_lines():
+                    if line.startswith("event:"):
+                        ev_name = line[6:].strip()
+                    elif line.startswith("data:"):
+                        data_s = line[5:].strip()
+                        if data_s == "[DONE]":
+                            break
+                        try:
+                            data = json.loads(data_s)
+                        except ValueError:
+                            continue
+                        for ev in st.feed(ev_name or data.get("type", ""), data):
+                            yield ev
+                for ev in st.finish():
+                    yield ev
+                usage.record(deployment, st.input_tokens, st.output_tokens, 200, r.headers)
+            except httpx.HTTPError as e:
+                yield sse("error", tr.error_body(502, f"upstream stream error: {e}"))
+            finally:
+                await r.aclose()
+
+        return StreamingResponse(rgen(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
     @app.post("/v1/messages")
     async def messages(request: Request):
         cfg = cfgmod.load()  # re-read each call: `proxyllm select` takes effect live
@@ -102,11 +168,13 @@ def create_app() -> FastAPI:
         deployment = tr.resolve_deployment(model, cfg)
         if deployment.lower().startswith("claude"):
             return await passthrough(request, cfg, body, deployment)
+        stream = bool(body.get("stream"))
+        if deployment in use_responses:
+            return await call_responses(cfg, body, model, deployment, stream)
         oai = tr.request_to_openai(body, deployment)
         if deployment in no_reasoning_tools and oai.get("tools"):
             oai["reasoning_effort"] = "none"
         url, params, headers = upstream(cfg, deployment)
-        stream = bool(body.get("stream"))
         if stream:
             oai["stream"] = True
             oai["stream_options"] = {"include_usage": True}
@@ -121,17 +189,31 @@ def create_app() -> FastAPI:
         except httpx.HTTPError as e:
             return JSONResponse(tr.error_body(502, f"upstream connection error: {e}"), status_code=502)
 
-        if r.status_code == 400 and oai.get("tools") and oai.get("reasoning_effort") != "none":
+        if r.status_code == 400 and oai.get("tools"):
             raw = (await r.aread()) if stream else r.content
             if b"reasoning_effort" in raw:
                 if stream:
                     await r.aclose()
+                if b"does not support 'none'" in raw:
+                    use_responses.add(deployment)
+                    return await call_responses(cfg, body, model, deployment, stream)
                 no_reasoning_tools.add(deployment)
                 oai["reasoning_effort"] = "none"
                 try:
                     r = await send_once()
                 except httpx.HTTPError as e:
                     return JSONResponse(tr.error_body(502, f"upstream connection error: {e}"), status_code=502)
+                if r.status_code == 400:
+                    raw2 = (await r.aread()) if stream else r.content
+                    if b"does not support 'none'" in raw2:
+                        if stream:
+                            await r.aclose()
+                        use_responses.add(deployment)
+                        return await call_responses(cfg, body, model, deployment, stream)
+                    if stream:
+                        await r.aclose()
+                        usage.record(deployment, 0, 0, 400, r.headers)
+                        return _err(400, raw2)
             elif stream:
                 await r.aclose()
                 usage.record(deployment, 0, 0, 400, r.headers)
