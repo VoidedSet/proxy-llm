@@ -1,6 +1,7 @@
 """Anthropic Messages <-> OpenAI chat-completions translation (non-streaming)."""
 from __future__ import annotations
 
+import hashlib
 import json
 import uuid
 
@@ -20,6 +21,16 @@ def resolve_deployment(model: str, cfg: Config) -> str:
         if role in low and cfg.roles.get(role):
             return cfg.roles[role]
     return cfg.roles.get("sonnet") or (cfg.selected[0] if cfg.selected else model)
+
+
+def _cache_key(deployment: str, body: dict) -> str:
+    """Stable key per (deployment, system, tools) to pin Azure's prompt-cache shard."""
+    h = hashlib.sha256()
+    h.update(deployment.encode("utf-8"))
+    h.update(_text_of(body.get("system") or "").encode("utf-8"))
+    for t in body.get("tools") or []:
+        h.update(t.get("name", "").encode("utf-8"))
+    return "proxyllm-" + h.hexdigest()[:24]
 
 
 def _text_of(content) -> str:
@@ -43,7 +54,7 @@ def request_to_openai(body: dict, deployment: str) -> dict:
             text = _text_of(content)
             calls = [
                 {"id": b["id"], "type": "function",
-                 "function": {"name": b["name"], "arguments": json.dumps(b.get("input", {}))}}
+                 "function": {"name": b["name"], "arguments": json.dumps(b.get("input", {}), sort_keys=True)}}
                 for b in content if b.get("type") == "tool_use"
             ]
             out: dict = {"role": "assistant", "content": text or None}
@@ -75,7 +86,7 @@ def request_to_openai(body: dict, deployment: str) -> dict:
                          else "\n".join(p["text"] for p in parts)})
 
     info = catalog.lookup(deployment)
-    out: dict = {"messages": msgs}
+    out: dict = {"messages": msgs, "prompt_cache_key": _cache_key(deployment, body)}
     mt = body.get("max_tokens")
     if mt:
         cap = info.get("max_output")
@@ -121,6 +132,8 @@ def response_to_anthropic(resp: dict, model: str) -> dict:
     if not content:
         content.append({"type": "text", "text": ""})
     u = resp.get("usage") or {}
+    cached = (u.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
+    prompt_tok = u.get("prompt_tokens", 0)
     return {
         "id": "msg_" + uuid.uuid4().hex[:24],
         "type": "message",
@@ -129,7 +142,11 @@ def response_to_anthropic(resp: dict, model: str) -> dict:
         "content": content,
         "stop_reason": STOP_MAP.get(choice.get("finish_reason"), "end_turn"),
         "stop_sequence": None,
-        "usage": {"input_tokens": u.get("prompt_tokens", 0), "output_tokens": u.get("completion_tokens", 0)},
+        "usage": {
+            "input_tokens": max(0, prompt_tok - cached),
+            "output_tokens": u.get("completion_tokens", 0),
+            "cache_read_input_tokens": cached,
+        },
     }
 
 

@@ -6,7 +6,7 @@ import uuid
 
 from . import catalog
 from .streaming import sse
-from .translate import _text_of
+from .translate import _cache_key, _text_of
 
 
 def request_to_responses(body: dict, deployment: str) -> dict:
@@ -26,7 +26,7 @@ def request_to_responses(body: dict, deployment: str) -> dict:
                         "type": "function_call",
                         "call_id": b["id"],
                         "name": b["name"],
-                        "arguments": json.dumps(b.get("input", {})),
+                        "arguments": json.dumps(b.get("input", {}), sort_keys=True),
                     })
             continue
         parts: list[dict] = []
@@ -48,7 +48,7 @@ def request_to_responses(body: dict, deployment: str) -> dict:
         if parts:
             items.append({"role": "user", "content": parts})
 
-    out: dict = {"model": deployment, "input": items}
+    out: dict = {"model": deployment, "input": items, "prompt_cache_key": _cache_key(deployment, body)}
     if body.get("system"):
         out["instructions"] = _text_of(body["system"])
     mt = body.get("max_tokens")
@@ -95,6 +95,8 @@ def responses_to_anthropic(resp: dict, model: str) -> dict:
     reason = (resp.get("incomplete_details") or {}).get("reason")
     stop = "tool_use" if has_tool else ("max_tokens" if reason == "max_output_tokens" else "end_turn")
     u = resp.get("usage") or {}
+    cached = (u.get("input_tokens_details") or {}).get("cached_tokens", 0)
+    in_tok = u.get("input_tokens", 0)
     return {
         "id": "msg_" + uuid.uuid4().hex[:24],
         "type": "message",
@@ -103,7 +105,11 @@ def responses_to_anthropic(resp: dict, model: str) -> dict:
         "content": content,
         "stop_reason": stop,
         "stop_sequence": None,
-        "usage": {"input_tokens": u.get("input_tokens", 0), "output_tokens": u.get("output_tokens", 0)},
+        "usage": {
+            "input_tokens": max(0, in_tok - cached),
+            "output_tokens": u.get("output_tokens", 0),
+            "cache_read_input_tokens": cached,
+        },
     }
 
 
@@ -117,6 +123,7 @@ class ResponsesStreamTranslator:
         self.incomplete_reason: str | None = None
         self.input_tokens = 0
         self.output_tokens = 0
+        self.cached_tokens = 0
         self.finished = False
 
     def _start(self) -> list[str]:
@@ -167,6 +174,7 @@ class ResponsesStreamTranslator:
             u = resp.get("usage") or {}
             self.input_tokens = u.get("input_tokens", self.input_tokens)
             self.output_tokens = u.get("output_tokens", self.output_tokens)
+            self.cached_tokens = (u.get("input_tokens_details") or {}).get("cached_tokens", self.cached_tokens)
             self.incomplete_reason = (resp.get("incomplete_details") or {}).get("reason")
         return out
 
@@ -179,6 +187,10 @@ class ResponsesStreamTranslator:
         out.append(sse("message_delta", {
             "type": "message_delta",
             "delta": {"stop_reason": stop, "stop_sequence": None},
-            "usage": {"input_tokens": self.input_tokens, "output_tokens": self.output_tokens}}))
+            "usage": {
+                "input_tokens": max(0, self.input_tokens - self.cached_tokens),
+                "output_tokens": self.output_tokens,
+                "cache_read_input_tokens": self.cached_tokens,
+            }}))
         out.append(sse("message_stop", {"type": "message_stop"}))
         return out

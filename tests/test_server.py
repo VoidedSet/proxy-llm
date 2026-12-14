@@ -65,7 +65,7 @@ def test_response_tool_call():
         "content": None, "tool_calls": [{"id": "c1", "function": {"name": "ls", "arguments": '{"x":1}'}}]}}],
         "usage": {"prompt_tokens": 3, "completion_tokens": 4}}, "m")
     assert r["stop_reason"] == "tool_use" and r["content"][0]["input"] == {"x": 1}
-    assert r["usage"] == {"input_tokens": 3, "output_tokens": 4}
+    assert r["usage"] == {"input_tokens": 3, "output_tokens": 4, "cache_read_input_tokens": 0}
 
 
 @respx.mock
@@ -114,3 +114,28 @@ def test_reasoning_effort_none_retry_with_tools(tmp_path, monkeypatch):
     assert r.status_code == 200 and r.json()["content"][0]["text"] == "ok"
     assert len(route.calls) == 2
     assert json.loads(route.calls[1].request.content)["reasoning_effort"] == "none"
+
+
+def test_cached_tokens_mapping():
+    r = tr.response_to_anthropic({
+        "choices": [{"finish_reason": "stop", "message": {"content": "ok"}}],
+        "usage": {"prompt_tokens": 1000, "completion_tokens": 20, "prompt_tokens_details": {"cached_tokens": 800}},
+    }, "m")
+    assert r["usage"] == {"input_tokens": 200, "output_tokens": 20, "cache_read_input_tokens": 800}
+
+
+@respx.mock
+def test_prompt_cache_key_sent_and_fallback(tmp_path, monkeypatch):
+    setup_cfg(tmp_path, monkeypatch)
+    route = respx.post(f"{EP}/openai/deployments/gpt-5-luna/chat/completions").mock(
+        side_effect=[
+            httpx.Response(400, json={"error": {"message": "Extra inputs are not permitted: prompt_cache_key"}}),
+            httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {"content": "ok"}}],
+                                      "usage": {"prompt_tokens": 10, "completion_tokens": 2}}),
+        ]
+    )
+    r = post("/v1/messages", json={"model": "claude-sonnet", "max_tokens": 5, "system": "sys",
+                                   "messages": [{"role": "user", "content": "hi"}]})
+    assert r.status_code == 200 and len(route.calls) == 2
+    assert "prompt_cache_key" in json.loads(route.calls[0].request.content)
+    assert "prompt_cache_key" not in json.loads(route.calls[1].request.content)
