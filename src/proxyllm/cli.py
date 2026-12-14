@@ -370,13 +370,13 @@ def usage(days: int = typer.Option(0, help="Only the last N days (0 = all time)"
         return
     t = Table(title="proxyllm usage")
     t.add_column("deployment")
-    for c in ("requests", "errors", "input tok", "output tok", "total tok"):
+    for c in ("requests", "errors", "input tok", "cache read", "output tok", "total tok"):
         t.add_column(c, justify="right")
     t.add_column("last rate limit")
-    ranked = sorted(data.items(), key=lambda kv: (kv[1]["in"] + kv[1]["out"], kv[1]["requests"]), reverse=True)
+    ranked = sorted(data.items(), key=lambda kv: (kv[1]["in"] + kv[1]["out"] + kv[1]["cache_read"], kv[1]["requests"]), reverse=True)
     for name, d in ranked:
         rl = ", ".join(f"{k.replace('x-ratelimit-', '')}={v}" for k, v in d["rate_limit"].items()) or "-"
-        tot = d["in"] + d["out"]
+        tot = d["in"] + d["out"] + d["cache_read"]
         t.add_row(name, str(d["requests"]), str(d["errors"]),
-                  _fmt_tok(d["in"]), _fmt_tok(d["out"]), _fmt_tok(tot), rl)
+                  _fmt_tok(d["in"]), _fmt_tok(d["cache_read"]), _fmt_tok(d["out"]), _fmt_tok(tot), rl)
     console.print(t)

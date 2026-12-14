@@ -12,10 +12,11 @@ def _path():
     return home_dir() / "usage.jsonl"
 
 
-def record(deployment: str, input_tokens: int, output_tokens: int, status: int, headers=None) -> None:
+def record(deployment: str, input_tokens: int, output_tokens: int, status: int, headers=None,
+           cache_read: int = 0) -> None:
     rl = {h: headers[h] for h in RATE_HEADERS if headers is not None and h in headers}
     rec = {"ts": int(time.time()), "deployment": deployment, "in": input_tokens, "out": output_tokens,
-           "status": status, "rate_limit": rl}
+           "cache_read": cache_read, "status": status, "rate_limit": rl}
     try:
         p = _path()
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -37,11 +38,12 @@ def summarize(since: int = 0) -> dict[str, dict]:
             continue
         if r["ts"] < since:
             continue
-        d = out.setdefault(r["deployment"], {"requests": 0, "errors": 0, "in": 0, "out": 0, "rate_limit": {}})
+        d = out.setdefault(r["deployment"], {"requests": 0, "errors": 0, "in": 0, "out": 0, "cache_read": 0, "rate_limit": {}})
         d["requests"] += 1
         d["errors"] += r["status"] != 200
         d["in"] += r["in"]
         d["out"] += r["out"]
+        d["cache_read"] += r.get("cache_read", 0)
         if r.get("rate_limit"):
             d["rate_limit"] = r["rate_limit"]  # latest seen
     return out

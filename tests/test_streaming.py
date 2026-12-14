@@ -35,7 +35,7 @@ def test_text_stream():
     assert names == ["message_start", "content_block_start", "content_block_delta", "content_block_delta",
                      "content_block_stop", "message_delta", "message_stop"]
     assert ev[-2][1]["delta"]["stop_reason"] == "end_turn"
-    assert ev[-2][1]["usage"] == {"input_tokens": 5, "output_tokens": 2}
+    assert ev[-2][1]["usage"] == {"input_tokens": 5, "output_tokens": 2, "cache_read_input_tokens": 0}
 
 
 def test_tool_stream_after_text():

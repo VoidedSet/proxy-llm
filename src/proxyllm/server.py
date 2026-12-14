@@ -43,6 +43,7 @@ def create_app() -> FastAPI:
     working_base: dict[str, str] = {}
     no_reasoning_tools: set[str] = set()
     use_responses: set[str] = set()
+    no_cache_key: set[str] = set()
 
     def anthropic_bases(cfg) -> list[str]:
         if cfg.anthropic_base_url:
@@ -98,6 +99,8 @@ def create_app() -> FastAPI:
 
     async def call_responses(cfg, body: dict, model: str, deployment: str, stream: bool):
         payload = respmod.request_to_responses(body, deployment)
+        if deployment in no_cache_key:
+            payload.pop("prompt_cache_key", None)
         if stream:
             payload["stream"] = True
         headers = {"api-key": cfg.effective_key(), "content-type": "application/json"}
@@ -105,26 +108,52 @@ def create_app() -> FastAPI:
             (f"{cfg.endpoint}/openai/responses", {"api-version": cfg.api_version}),
             (f"{cfg.endpoint}/openai/v1/responses", {}),
         ]
-        r = None
-        for i, (u, p) in enumerate(targets):
-            try:
-                r = await (http.send(http.build_request("POST", u, params=p, headers=headers, json=payload), stream=True)
-                           if stream else http.post(u, params=p, headers=headers, json=payload))
-            except httpx.HTTPError as e:
-                if i == len(targets) - 1:
-                    return JSONResponse(tr.error_body(502, f"upstream connection error: {e}"), status_code=502)
-                continue
-            if r.status_code == 404 and i < len(targets) - 1:
+
+        async def send_resp():
+            last = None
+            for i, (u, p) in enumerate(targets):
+                try:
+                    last = await (http.send(http.build_request("POST", u, params=p, headers=headers, json=payload), stream=True)
+                                  if stream else http.post(u, params=p, headers=headers, json=payload))
+                except httpx.HTTPError as e:
+                    if i == len(targets) - 1:
+                        raise e
+                    continue
+                if last.status_code == 404 and i < len(targets) - 1:
+                    if stream:
+                        await last.aclose()
+                    continue
+                break
+            return last
+
+        try:
+            r = await send_resp()
+        except httpx.HTTPError as e:
+            return JSONResponse(tr.error_body(502, f"upstream connection error: {e}"), status_code=502)
+
+        if r.status_code == 400 and "prompt_cache_key" in payload:
+            raw = (await r.aread()) if stream else r.content
+            if b"prompt_cache_key" in raw:
                 if stream:
                     await r.aclose()
-                continue
-            break
+                no_cache_key.add(deployment)
+                payload.pop("prompt_cache_key", None)
+                try:
+                    r = await send_resp()
+                except httpx.HTTPError as e:
+                    return JSONResponse(tr.error_body(502, f"upstream connection error: {e}"), status_code=502)
+            elif stream:
+                await r.aclose()
+                usage.record(deployment, 0, 0, 400, r.headers)
+                return _err(400, raw)
+
         if not stream:
             if r.status_code != 200:
                 usage.record(deployment, 0, 0, r.status_code, r.headers)
                 return _err(r.status_code, r.content)
             out = respmod.responses_to_anthropic(r.json(), model or deployment)
-            usage.record(deployment, out["usage"]["input_tokens"], out["usage"]["output_tokens"], 200, r.headers)
+            usage.record(deployment, out["usage"]["input_tokens"], out["usage"]["output_tokens"], 200,
+                         r.headers, cache_read=out["usage"].get("cache_read_input_tokens", 0))
             return JSONResponse(out)
         if r.status_code != 200:
             raw = await r.aread()
@@ -151,7 +180,8 @@ def create_app() -> FastAPI:
                             yield ev
                 for ev in st.finish():
                     yield ev
-                usage.record(deployment, st.input_tokens, st.output_tokens, 200, r.headers)
+                usage.record(deployment, max(0, st.input_tokens - st.cached_tokens), st.output_tokens, 200,
+                             r.headers, cache_read=st.cached_tokens)
             except httpx.HTTPError as e:
                 yield sse("error", tr.error_body(502, f"upstream stream error: {e}"))
             finally:
@@ -172,6 +202,8 @@ def create_app() -> FastAPI:
         if deployment in use_responses:
             return await call_responses(cfg, body, model, deployment, stream)
         oai = tr.request_to_openai(body, deployment)
+        if deployment in no_cache_key:
+            oai.pop("prompt_cache_key", None)
         if deployment in no_reasoning_tools and oai.get("tools"):
             oai["reasoning_effort"] = "none"
         url, params, headers = upstream(cfg, deployment)
@@ -188,6 +220,22 @@ def create_app() -> FastAPI:
             r = await send_once()
         except httpx.HTTPError as e:
             return JSONResponse(tr.error_body(502, f"upstream connection error: {e}"), status_code=502)
+
+        if r.status_code == 400 and "prompt_cache_key" in oai:
+            raw_ck = (await r.aread()) if stream else r.content
+            if b"prompt_cache_key" in raw_ck:
+                if stream:
+                    await r.aclose()
+                no_cache_key.add(deployment)
+                oai.pop("prompt_cache_key", None)
+                try:
+                    r = await send_once()
+                except httpx.HTTPError as e:
+                    return JSONResponse(tr.error_body(502, f"upstream connection error: {e}"), status_code=502)
+            elif stream and not (oai.get("tools") and b"reasoning_effort" in raw_ck):
+                await r.aclose()
+                usage.record(deployment, 0, 0, 400, r.headers)
+                return _err(400, raw_ck)
 
         if r.status_code == 400 and oai.get("tools"):
             raw = (await r.aread()) if stream else r.content
@@ -224,7 +272,8 @@ def create_app() -> FastAPI:
                 usage.record(deployment, 0, 0, r.status_code, r.headers)
                 return _err(r.status_code, r.content)
             resp = tr.response_to_anthropic(r.json(), model or deployment)
-            usage.record(deployment, resp["usage"]["input_tokens"], resp["usage"]["output_tokens"], 200, r.headers)
+            usage.record(deployment, resp["usage"]["input_tokens"], resp["usage"]["output_tokens"], 200,
+                         r.headers, cache_read=resp["usage"].get("cache_read_input_tokens", 0))
             return JSONResponse(resp)
 
         if r.status_code != 200:
@@ -250,7 +299,8 @@ def create_app() -> FastAPI:
                         yield ev
                 for ev in st.finish():
                     yield ev
-                usage.record(deployment, st.input_tokens, st.output_tokens, 200, r.headers)
+                usage.record(deployment, max(0, st.input_tokens - st.cached_tokens), st.output_tokens, 200,
+                             r.headers, cache_read=st.cached_tokens)
             except httpx.HTTPError as e:
                 yield sse("error", tr.error_body(502, f"upstream stream error: {e}"))
             finally:

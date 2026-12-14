@@ -21,6 +21,7 @@ class StreamTranslator:
         self.finish_reason: str | None = None
         self.input_tokens = 0
         self.output_tokens = 0
+        self.cached_tokens = 0
 
     def _start(self) -> list[str]:
         if self.started:
@@ -43,6 +44,7 @@ class StreamTranslator:
         if u:
             self.input_tokens = u.get("prompt_tokens", self.input_tokens)
             self.output_tokens = u.get("completion_tokens", self.output_tokens)
+            self.cached_tokens = (u.get("prompt_tokens_details") or {}).get("cached_tokens", self.cached_tokens)
         for ch in chunk.get("choices") or []:
             d = ch.get("delta") or {}
             if d.get("content"):
@@ -79,6 +81,10 @@ class StreamTranslator:
         out.append(sse("message_delta", {
             "type": "message_delta",
             "delta": {"stop_reason": STOP_MAP.get(self.finish_reason, "end_turn"), "stop_sequence": None},
-            "usage": {"input_tokens": self.input_tokens, "output_tokens": self.output_tokens}}))
+            "usage": {
+                "input_tokens": max(0, self.input_tokens - self.cached_tokens),
+                "output_tokens": self.output_tokens,
+                "cache_read_input_tokens": self.cached_tokens,
+            }}))
         out.append(sse("message_stop", {"type": "message_stop"}))
         return out
