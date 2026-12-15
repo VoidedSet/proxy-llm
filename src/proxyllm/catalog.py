@@ -9,9 +9,15 @@ import json
 
 from .config import home_dir
 
-# prefix -> facts (context in tokens)
+# prefix -> facts (context in tokens; price in USD per 1M tokens)
 STATIC: dict[str, dict] = {
+    "gpt-6.1-sol": {"context": 400_000, "max_output": 128_000, "reasoning": True, "vision": True, "tools": True,
+                    "price": {"in": 2.00, "cached": 0.10, "out": 10.00}},
+    "gpt-6-luna": {"context": 400_000, "max_output": 128_000, "reasoning": True, "vision": True, "tools": True,
+                   "price": {"in": 0.10, "cached": 0.01, "out": 0.50}},
     "gpt-6": {"context": 400_000, "max_output": 128_000, "reasoning": True, "vision": True, "tools": True},
+    "gpt-5.6-terra": {"context": 400_000, "max_output": 128_000, "reasoning": True, "vision": True, "tools": True,
+                      "price": {"in": 2.00, "cached": 0.20, "out": 12.00}},
     "gpt-5": {"context": 400_000, "max_output": 128_000, "reasoning": True, "vision": True, "tools": True},
     "gpt-4.1": {"context": 1_047_576, "max_output": 32_768, "reasoning": False, "vision": True, "tools": True},
     "gpt-4o": {"context": 128_000, "max_output": 16_384, "reasoning": False, "vision": True, "tools": True},

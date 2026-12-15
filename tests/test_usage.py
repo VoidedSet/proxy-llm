@@ -18,3 +18,16 @@ def test_fmt_tok():
     assert _fmt_tok(500) == "500"
     assert _fmt_tok(12_400) == "12.4k"
     assert _fmt_tok(1_250_000) == "1.25M"
+
+
+def test_est_cost_and_zero_filter(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+    from proxyllm import cli, usage
+
+    monkeypatch.setenv("PROXYLLM_HOME", str(tmp_path))
+    usage.record("gpt-6-luna", 1_000_000, 1_000_000, 200, cache_read=1_000_000)
+    usage.record("claude-fable-5-2", 0, 0, 404)
+    res = CliRunner().invoke(cli.app, ["usage"])
+    assert res.exit_code == 0
+    assert "gpt-6-luna" in res.output and "$0.61" in res.output
+    assert "claude-fable-5-2" not in res.output

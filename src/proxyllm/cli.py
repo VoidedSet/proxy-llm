@@ -350,10 +350,19 @@ def _fmt_tok(n: int) -> str:
     return str(n)
 
 
+def _est_cost(name: str, d: dict) -> float | None:
+    from . import catalog
+
+    p = catalog.lookup(name).get("price")
+    if not p:
+        return None
+    return (d["in"] * p["in"] + d["cache_read"] * p["cached"] + d["out"] * p["out"]) / 1_000_000
+
+
 @app.command()
 def usage(days: int = typer.Option(0, help="Only the last N days (0 = all time)"),
           reset: bool = typer.Option(False, help="Delete the usage log")):
-    """Token/request counts seen by the proxy, plus last rate limits reported by Azure."""
+    """Token/request counts seen by the proxy, plus estimated cost and last Azure rate limits."""
     import time
 
     from rich.table import Table
@@ -365,18 +374,38 @@ def usage(days: int = typer.Option(0, help="Only the last N days (0 = all time)"
         console.print("usage log cleared")
         return
     data = u.summarize(int(time.time()) - days * 86400 if days else 0)
+    data = {k: v for k, v in data.items() if v["in"] or v["out"] or v["cache_read"]}
     if not data:
         console.print("No usage recorded yet.")
         return
     t = Table(title="proxyllm usage")
-    t.add_column("deployment")
-    for c in ("requests", "errors", "input tok", "cache read", "output tok", "total tok"):
+    t.add_column("deployment", no_wrap=True)
+    for c in ("requests", "errors", "input tok", "cache read", "output tok", "total tok", "est. cost"):
         t.add_column(c, justify="right")
     t.add_column("last rate limit")
     ranked = sorted(data.items(), key=lambda kv: (kv[1]["in"] + kv[1]["out"] + kv[1]["cache_read"], kv[1]["requests"]), reverse=True)
+    tot_req = tot_err = tot_in = tot_cr = tot_out = 0
+    tot_cost = 0.0
+    any_cost = False
     for name, d in ranked:
         rl = ", ".join(f"{k.replace('x-ratelimit-', '')}={v}" for k, v in d["rate_limit"].items()) or "-"
         tot = d["in"] + d["out"] + d["cache_read"]
+        cost = _est_cost(name, d)
+        if cost is not None:
+            tot_cost += cost
+            any_cost = True
+        tot_req += d["requests"]
+        tot_err += d["errors"]
+        tot_in += d["in"]
+        tot_cr += d["cache_read"]
+        tot_out += d["out"]
         t.add_row(name, str(d["requests"]), str(d["errors"]),
-                  _fmt_tok(d["in"]), _fmt_tok(d["cache_read"]), _fmt_tok(d["out"]), _fmt_tok(tot), rl)
+                  _fmt_tok(d["in"]), _fmt_tok(d["cache_read"]), _fmt_tok(d["out"]), _fmt_tok(tot),
+                  f"${cost:,.2f}" if cost is not None else "-", rl)
+    if len(ranked) > 1:
+        t.add_section()
+        t.add_row("[bold]total[/bold]", str(tot_req), str(tot_err),
+                  _fmt_tok(tot_in), _fmt_tok(tot_cr), _fmt_tok(tot_out),
+                  _fmt_tok(tot_in + tot_cr + tot_out),
+                  f"[bold]${tot_cost:,.2f}[/bold]" if any_cost else "-", "")
     console.print(t)
