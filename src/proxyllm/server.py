@@ -44,6 +44,25 @@ def create_app() -> FastAPI:
     no_reasoning_tools: set[str] = set()
     use_responses: set[str] = set()
     no_cache_key: set[str] = set()
+    no_cache_options: set[str] = set()
+
+    def strip_cache_params(payload: dict, deployment: str) -> None:
+        if deployment in no_cache_key:
+            payload.pop("prompt_cache_key", None)
+        if deployment in no_cache_options:
+            payload.pop("prompt_cache_options", None)
+
+    def handle_cache_400(raw: bytes, payload: dict, deployment: str) -> bool:
+        changed = False
+        if b"prompt_cache_options" in raw and "prompt_cache_options" in payload:
+            no_cache_options.add(deployment)
+            payload.pop("prompt_cache_options", None)
+            changed = True
+        if b"prompt_cache_key" in raw and "prompt_cache_key" in payload:
+            no_cache_key.add(deployment)
+            payload.pop("prompt_cache_key", None)
+            changed = True
+        return changed
 
     def anthropic_bases(cfg) -> list[str]:
         if cfg.anthropic_base_url:
@@ -99,8 +118,7 @@ def create_app() -> FastAPI:
 
     async def call_responses(cfg, body: dict, model: str, deployment: str, stream: bool):
         payload = respmod.request_to_responses(body, deployment)
-        if deployment in no_cache_key:
-            payload.pop("prompt_cache_key", None)
+        strip_cache_params(payload, deployment)
         if stream:
             payload["stream"] = True
         headers = {"api-key": cfg.effective_key(), "content-type": "application/json"}
@@ -131,13 +149,11 @@ def create_app() -> FastAPI:
         except httpx.HTTPError as e:
             return JSONResponse(tr.error_body(502, f"upstream connection error: {e}"), status_code=502)
 
-        if r.status_code == 400 and "prompt_cache_key" in payload:
+        if r.status_code == 400 and ("prompt_cache_key" in payload or "prompt_cache_options" in payload):
             raw = (await r.aread()) if stream else r.content
-            if b"prompt_cache_key" in raw:
+            if handle_cache_400(raw, payload, deployment):
                 if stream:
                     await r.aclose()
-                no_cache_key.add(deployment)
-                payload.pop("prompt_cache_key", None)
                 try:
                     r = await send_resp()
                 except httpx.HTTPError as e:
@@ -202,8 +218,7 @@ def create_app() -> FastAPI:
         if deployment in use_responses:
             return await call_responses(cfg, body, model, deployment, stream)
         oai = tr.request_to_openai(body, deployment)
-        if deployment in no_cache_key:
-            oai.pop("prompt_cache_key", None)
+        strip_cache_params(oai, deployment)
         if deployment in no_reasoning_tools and oai.get("tools"):
             oai["reasoning_effort"] = "none"
         url, params, headers = upstream(cfg, deployment)
@@ -221,13 +236,11 @@ def create_app() -> FastAPI:
         except httpx.HTTPError as e:
             return JSONResponse(tr.error_body(502, f"upstream connection error: {e}"), status_code=502)
 
-        if r.status_code == 400 and "prompt_cache_key" in oai:
+        if r.status_code == 400 and ("prompt_cache_key" in oai or "prompt_cache_options" in oai):
             raw_ck = (await r.aread()) if stream else r.content
-            if b"prompt_cache_key" in raw_ck:
+            if handle_cache_400(raw_ck, oai, deployment):
                 if stream:
                     await r.aclose()
-                no_cache_key.add(deployment)
-                oai.pop("prompt_cache_key", None)
                 try:
                     r = await send_once()
                 except httpx.HTTPError as e:

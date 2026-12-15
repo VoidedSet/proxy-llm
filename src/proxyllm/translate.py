@@ -33,6 +33,13 @@ def _cache_key(deployment: str, body: dict) -> str:
     return "proxyllm-" + h.hexdigest()[:24]
 
 
+def cache_options(deployment: str) -> dict | None:
+    """GPT-6 on Azure Foundry supports extended 12h prompt cache TTL."""
+    if deployment.lower().startswith("gpt-6"):
+        return {"ttl": "12h"}
+    return None
+
+
 def _text_of(content) -> str:
     if isinstance(content, str):
         return content
@@ -87,6 +94,8 @@ def request_to_openai(body: dict, deployment: str) -> dict:
 
     info = catalog.lookup(deployment)
     out: dict = {"messages": msgs, "prompt_cache_key": _cache_key(deployment, body)}
+    if opts := cache_options(deployment):
+        out["prompt_cache_options"] = opts
     mt = body.get("max_tokens")
     if mt:
         cap = info.get("max_output")
