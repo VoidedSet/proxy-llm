@@ -6,7 +6,7 @@ import uuid
 
 from . import catalog
 from .streaming import sse
-from .translate import _cache_key, _text_of
+from .translate import _cache_key, _text_of, cache_options
 
 
 def request_to_responses(body: dict, deployment: str) -> dict:
@@ -49,6 +49,8 @@ def request_to_responses(body: dict, deployment: str) -> dict:
             items.append({"role": "user", "content": parts})
 
     out: dict = {"model": deployment, "input": items, "prompt_cache_key": _cache_key(deployment, body)}
+    if opts := cache_options(deployment):
+        out["prompt_cache_options"] = opts
     if body.get("system"):
         out["instructions"] = _text_of(body["system"])
     mt = body.get("max_tokens")

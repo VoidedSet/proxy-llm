@@ -139,3 +139,25 @@ def test_prompt_cache_key_sent_and_fallback(tmp_path, monkeypatch):
     assert r.status_code == 200 and len(route.calls) == 2
     assert "prompt_cache_key" in json.loads(route.calls[0].request.content)
     assert "prompt_cache_key" not in json.loads(route.calls[1].request.content)
+
+
+def test_gpt6_ttl_12h():
+    assert tr.request_to_openai({"messages": [{"role": "user", "content": "hi"}]}, "gpt-6-luna")["prompt_cache_options"] == {"ttl": "12h"}
+    assert "prompt_cache_options" not in tr.request_to_openai({"messages": [{"role": "user", "content": "hi"}]}, "gpt-5.6-terra")
+
+
+@respx.mock
+def test_prompt_cache_options_fallback(tmp_path, monkeypatch):
+    monkeypatch.setenv("PROXYLLM_HOME", str(tmp_path))
+    config.save(config.Config(endpoint=EP, api_key="k", roles={"sonnet": "gpt-6-luna"}, selected=["gpt-6-luna"]))
+    route = respx.post(f"{EP}/openai/deployments/gpt-6-luna/chat/completions").mock(
+        side_effect=[
+            httpx.Response(400, json={"error": {"message": "Extra inputs are not permitted: prompt_cache_options"}}),
+            httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {"content": "ok"}}],
+                                      "usage": {"prompt_tokens": 10, "completion_tokens": 2}}),
+        ]
+    )
+    r = post("/v1/messages", json={"model": "claude-sonnet", "max_tokens": 5, "messages": [{"role": "user", "content": "hi"}]})
+    assert r.status_code == 200 and len(route.calls) == 2
+    assert json.loads(route.calls[0].request.content)["prompt_cache_options"] == {"ttl": "12h"}
+    assert "prompt_cache_options" not in json.loads(route.calls[1].request.content)
